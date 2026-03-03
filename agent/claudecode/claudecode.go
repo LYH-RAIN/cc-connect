@@ -1,0 +1,512 @@
+package claudecode
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"unicode/utf8"
+
+	"github.com/chenhg5/cc-connect/core"
+)
+
+func init() {
+	core.RegisterAgent("claudecode", New)
+}
+
+// Agent drives Claude Code CLI using --input-format stream-json
+// and --permission-prompt-tool stdio for bidirectional communication.
+//
+// Permission modes (maps to Claude's --permission-mode):
+//   - "default":           every tool call requires user approval
+//   - "acceptEdits":       auto-approve file edit tools, ask for others
+//   - "plan":              plan only, no execution until approved
+//   - "bypassPermissions": auto-approve everything (YOLO mode)
+type Agent struct {
+	workDir      string
+	model        string
+	mode         string // "default" | "acceptEdits" | "plan" | "bypassPermissions"
+	allowedTools []string
+	providers    []core.ProviderConfig
+	activeIdx    int // -1 = no provider set
+	sessionEnv   []string
+	mu           sync.Mutex
+}
+
+func New(opts map[string]any) (core.Agent, error) {
+	workDir, _ := opts["work_dir"].(string)
+	if workDir == "" {
+		workDir = "."
+	}
+	model, _ := opts["model"].(string)
+	mode, _ := opts["mode"].(string)
+	mode = normalizePermissionMode(mode)
+
+	var allowedTools []string
+	if tools, ok := opts["allowed_tools"].([]any); ok {
+		for _, t := range tools {
+			if s, ok := t.(string); ok {
+				allowedTools = append(allowedTools, s)
+			}
+		}
+	}
+
+	if _, err := exec.LookPath("claude"); err != nil {
+		return nil, fmt.Errorf("claudecode: 'claude' CLI not found in PATH, please install Claude Code first")
+	}
+
+	return &Agent{
+		workDir:      workDir,
+		model:        model,
+		mode:         mode,
+		allowedTools: allowedTools,
+		activeIdx:    -1,
+	}, nil
+}
+
+// normalizePermissionMode maps user-friendly aliases to Claude CLI values.
+func normalizePermissionMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "acceptedits", "accept-edits", "accept_edits", "edit":
+		return "acceptEdits"
+	case "plan":
+		return "plan"
+	case "bypasspermissions", "bypass-permissions", "bypass_permissions",
+		"yolo", "auto":
+		return "bypassPermissions"
+	default:
+		return "default"
+	}
+}
+
+func (a *Agent) Name() string { return "claudecode" }
+
+func (a *Agent) SetModel(model string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.model = model
+	slog.Info("claudecode: model changed", "model", model)
+}
+
+func (a *Agent) GetModel() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.model
+}
+
+func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
+	if models := a.fetchModelsFromAPI(ctx); len(models) > 0 {
+		return models
+	}
+	return []core.ModelOption{
+		{Name: "sonnet", Desc: "Claude Sonnet 4 (balanced)"},
+		{Name: "opus", Desc: "Claude Opus 4 (most capable)"},
+		{Name: "haiku", Desc: "Claude Haiku 3.5 (fastest)"},
+	}
+}
+
+func (a *Agent) fetchModelsFromAPI(ctx context.Context) []core.ModelOption {
+	a.mu.Lock()
+	apiKey := ""
+	baseURL := ""
+	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
+		apiKey = a.providers[a.activeIdx].APIKey
+		baseURL = a.providers[a.activeIdx].BaseURL
+	}
+	a.mu.Unlock()
+
+	if apiKey == "" {
+		apiKey = os.Getenv("ANTHROPIC_API_KEY")
+	}
+	if apiKey == "" {
+		return nil
+	}
+	if baseURL == "" {
+		baseURL = os.Getenv("ANTHROPIC_BASE_URL")
+	}
+	if baseURL == "" {
+		baseURL = "https://api.anthropic.com"
+	}
+	baseURL = strings.TrimRight(baseURL, "/")
+
+	req, err := http.NewRequestWithContext(ctx, "GET", baseURL+"/v1/models", nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("x-api-key", apiKey)
+	req.Header.Set("anthropic-version", "2023-06-01")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		slog.Debug("claudecode: failed to fetch models", "error", err)
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+
+	var result struct {
+		Data []struct {
+			ID          string `json:"id"`
+			DisplayName string `json:"display_name"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil
+	}
+
+	var models []core.ModelOption
+	for _, m := range result.Data {
+		models = append(models, core.ModelOption{Name: m.ID, Desc: m.DisplayName})
+	}
+	return models
+}
+
+func (a *Agent) SetSessionEnv(env []string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.sessionEnv = env
+}
+
+// StartSession creates a persistent interactive Claude Code session.
+func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
+	a.mu.Lock()
+	tools := make([]string, len(a.allowedTools))
+	copy(tools, a.allowedTools)
+	model := a.model
+	extraEnv := a.providerEnvLocked()
+	extraEnv = append(extraEnv, a.sessionEnv...)
+	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
+		if m := a.providers[a.activeIdx].Model; m != "" {
+			model = m
+		}
+	}
+	a.mu.Unlock()
+
+	return newClaudeSession(ctx, a.workDir, model, sessionID, a.mode, tools, extraEnv)
+}
+
+func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, error) {
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return nil, fmt.Errorf("claudecode: cannot determine home dir: %w", err)
+	}
+
+	absWorkDir, err := filepath.Abs(a.workDir)
+	if err != nil {
+		return nil, fmt.Errorf("claudecode: resolve work_dir: %w", err)
+	}
+
+	projectDir := findProjectDir(homeDir, absWorkDir)
+	if projectDir == "" {
+		return nil, nil
+	}
+
+	entries, err := os.ReadDir(projectDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("claudecode: read project dir: %w", err)
+	}
+
+	var sessions []core.AgentSessionInfo
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".jsonl") {
+			continue
+		}
+
+		sessionID := strings.TrimSuffix(name, ".jsonl")
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+
+		summary, msgCount := scanSessionMeta(filepath.Join(projectDir, name))
+
+		sessions = append(sessions, core.AgentSessionInfo{
+			ID:           sessionID,
+			Summary:      summary,
+			MessageCount: msgCount,
+			ModifiedAt:   info.ModTime(),
+		})
+	}
+
+	sort.Slice(sessions, func(i, j int) bool {
+		return sessions[i].ModifiedAt.After(sessions[j].ModifiedAt)
+	})
+
+	return sessions, nil
+}
+
+func scanSessionMeta(path string) (string, int) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 256*1024), 256*1024)
+
+	var summary string
+	var count int
+
+	for scanner.Scan() {
+		var entry struct {
+			Type    string `json:"type"`
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		}
+		if err := json.Unmarshal(scanner.Bytes(), &entry); err != nil {
+			continue
+		}
+		if entry.Type == "user" || entry.Type == "assistant" {
+			count++
+			if summary == "" && entry.Type == "user" && entry.Message.Content != "" {
+				s := entry.Message.Content
+				if utf8.RuneCountInString(s) > 40 {
+					s = string([]rune(s)[:40]) + "..."
+				}
+				summary = s
+			}
+		}
+	}
+	return summary, count
+}
+
+func (a *Agent) Stop() error { return nil }
+
+// SetMode changes the permission mode for future sessions.
+func (a *Agent) SetMode(mode string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.mode = normalizePermissionMode(mode)
+	slog.Info("claudecode: permission mode changed", "mode", a.mode)
+}
+
+// GetMode returns the current permission mode.
+func (a *Agent) GetMode() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.mode
+}
+
+// PermissionModes returns all supported permission modes.
+func (a *Agent) PermissionModes() []core.PermissionModeInfo {
+	return []core.PermissionModeInfo{
+		{Key: "default", Name: "Default", NameZh: "默认", Desc: "Ask permission for every tool call", DescZh: "每次工具调用都需确认"},
+		{Key: "acceptEdits", Name: "Accept Edits", NameZh: "接受编辑", Desc: "Auto-approve file edits, ask for others", DescZh: "自动允许文件编辑，其他需确认"},
+		{Key: "plan", Name: "Plan Mode", NameZh: "计划模式", Desc: "Plan only, no execution until approved", DescZh: "只做规划不执行，审批后再执行"},
+		{Key: "bypassPermissions", Name: "YOLO", NameZh: "YOLO 模式", Desc: "Auto-approve everything", DescZh: "全部自动通过"},
+	}
+}
+
+// AddAllowedTools adds tools to the pre-allowed list (takes effect on next session).
+func (a *Agent) AddAllowedTools(tools ...string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	existing := make(map[string]bool)
+	for _, t := range a.allowedTools {
+		existing[t] = true
+	}
+	for _, tool := range tools {
+		if !existing[tool] {
+			a.allowedTools = append(a.allowedTools, tool)
+			existing[tool] = true
+		}
+	}
+	slog.Info("claudecode: updated allowed tools", "tools", tools, "total", len(a.allowedTools))
+	return nil
+}
+
+// GetAllowedTools returns the current list of pre-allowed tools.
+func (a *Agent) GetAllowedTools() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	result := make([]string, len(a.allowedTools))
+	copy(result, a.allowedTools)
+	return result
+}
+
+// ── ContextCompressor implementation ──────────────────────────
+
+func (a *Agent) CompressCommand() string { return "/compact" }
+
+// ── MemoryFileProvider implementation ─────────────────────────
+
+func (a *Agent) ProjectMemoryFile() string {
+	absDir, err := filepath.Abs(a.workDir)
+	if err != nil {
+		absDir = a.workDir
+	}
+	return filepath.Join(absDir, "CLAUDE.md")
+}
+
+func (a *Agent) GlobalMemoryFile() string {
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(homeDir, ".claude", "CLAUDE.md")
+}
+
+// ── ProviderSwitcher implementation ──────────────────────────
+
+func (a *Agent) SetProviders(providers []core.ProviderConfig) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.providers = providers
+}
+
+func (a *Agent) SetActiveProvider(name string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for i, p := range a.providers {
+		if p.Name == name {
+			a.activeIdx = i
+			slog.Info("claudecode: provider switched", "provider", name)
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Agent) GetActiveProvider() *core.ProviderConfig {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.activeIdx < 0 || a.activeIdx >= len(a.providers) {
+		return nil
+	}
+	p := a.providers[a.activeIdx]
+	return &p
+}
+
+func (a *Agent) ListProviders() []core.ProviderConfig {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	result := make([]core.ProviderConfig, len(a.providers))
+	copy(result, a.providers)
+	return result
+}
+
+// providerEnvLocked returns env vars for the active provider. Caller must hold mu.
+func (a *Agent) providerEnvLocked() []string {
+	if a.activeIdx < 0 || a.activeIdx >= len(a.providers) {
+		return nil
+	}
+	p := a.providers[a.activeIdx]
+	var env []string
+	if p.APIKey != "" {
+		env = append(env, "ANTHROPIC_API_KEY="+p.APIKey)
+	}
+	if p.BaseURL != "" {
+		env = append(env, "ANTHROPIC_BASE_URL="+p.BaseURL)
+	}
+	for k, v := range p.Env {
+		env = append(env, k+"="+v)
+	}
+	return env
+}
+
+// summarizeInput produces a short human-readable description of tool input.
+func summarizeInput(tool string, input any) string {
+	m, ok := input.(map[string]any)
+	if !ok {
+		return ""
+	}
+
+	switch tool {
+	case "Read", "Edit", "Write":
+		if fp, ok := m["file_path"].(string); ok {
+			return fp
+		}
+	case "Bash":
+		if cmd, ok := m["command"].(string); ok {
+			if utf8.RuneCountInString(cmd) > 200 {
+				return string([]rune(cmd)[:200]) + "..."
+			}
+			return cmd
+		}
+	case "Grep":
+		if p, ok := m["pattern"].(string); ok {
+			return p
+		}
+	case "Glob":
+		if p, ok := m["pattern"].(string); ok {
+			return p
+		}
+		if p, ok := m["glob_pattern"].(string); ok {
+			return p
+		}
+	}
+
+	b, err := json.Marshal(m)
+	if err != nil {
+		return ""
+	}
+	s := string(b)
+	if utf8.RuneCountInString(s) > 200 {
+		return string([]rune(s)[:200]) + "..."
+	}
+	return s
+}
+
+// findProjectDir locates the Claude Code session directory for a given work dir.
+// Claude Code stores sessions at ~/.claude/projects/{projectKey}/ where projectKey
+// is derived from the absolute path. On Windows, the key format may vary (colon
+// handling, slash direction), so we try multiple key candidates and fall back to
+// scanning the projects directory.
+func findProjectDir(homeDir, absWorkDir string) string {
+	projectsBase := filepath.Join(homeDir, ".claude", "projects")
+
+	// Build candidate keys: different ways Claude Code might encode the path
+	candidates := []string{
+		// Unix-style: replace OS separator with "-"
+		strings.ReplaceAll(absWorkDir, string(filepath.Separator), "-"),
+		// Windows: replace both "\" and ":" with "-"
+		strings.NewReplacer("/", "-", "\\", "-", ":", "-").Replace(absWorkDir),
+	}
+	// Also try with forward slashes (config might use forward slashes on Windows)
+	fwd := strings.ReplaceAll(absWorkDir, "\\", "/")
+	candidates = append(candidates, strings.ReplaceAll(fwd, "/", "-"))
+
+	for _, key := range candidates {
+		dir := filepath.Join(projectsBase, key)
+		if _, err := os.Stat(dir); err == nil {
+			return dir
+		}
+	}
+
+	// Fallback: scan the projects directory and find a match by
+	// comparing the tail of the encoded path (case-insensitive for Windows).
+	entries, err := os.ReadDir(projectsBase)
+	if err != nil {
+		return ""
+	}
+
+	normWork := strings.ToLower(strings.NewReplacer("/", "-", "\\", "-", ":", "-").Replace(absWorkDir))
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		normEntry := strings.ToLower(entry.Name())
+		if normEntry == normWork {
+			return filepath.Join(projectsBase, entry.Name())
+		}
+	}
+
+	return ""
+}

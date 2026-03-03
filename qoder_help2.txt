@@ -1,0 +1,64 @@
+﻿Qoder is a powerful terminal-based AI assistant that helps with software development tasks.
+It provides an interactive chat interface with AI capabilities, code analysis, and MCP integration
+to assist developers in writing, debugging, and understanding code directly from the terminal.
+
+Usage:
+  qodercli [flags]
+  qodercli [command]
+
+Examples:
+
+  # Run in interactive mode
+  qodercli
+
+  # Run in a specific directory
+  qodercli -w /path/to/project
+
+  # Print version
+  qodercli -v
+
+  # Run a single non-interactive prompt
+  qodercli -p "Explain the use of context in Go"
+
+  # Run a single non-interactive prompt with JSON output format
+  qodercli -p "Explain the use of context in Go" -f json
+
+  # Run a single non-interactive prompt with limited agent iterations
+  qodercli -p "Explain the use of context in Go" --max-turns 25
+
+Job Management Commands:
+  jobs         List concurrent job(s)
+  rm           Remove concurrent job(s)
+
+Additional Commands:
+  completion   Generate the autocompletion script for the specified shell
+  feedback     Submit feedback with optional images
+  help         Help about any command
+  mcp          Manage MCP (Model Context Protocol) servers
+  status       Show account and CLI status
+  update       Check remote version and self-update to the latest release
+
+Flags:
+      --agents string                  JSON object defining custom agents (e.g. '{"reviewer": {"description": "Reviews code", "prompt": "You are a code reviewer"}}')
+      --allowed-tools stringArray      Comma or space-separated list of allowed tool names (e.g. "Bash,Edit")
+      --attachment stringArray         Attachment path (can be specified multiple times, e.g. --attachment=image1.png --attachment=image2.jpg)
+      --branch string                  Branch name (only works with --worktree)
+  -c, --continue                       Continue the most recent conversation
+      --dangerously-skip-permissions   Bypass all permission checks
+      --disallowed-tools stringArray   Comma or space-separated list of disallowed tool names (e.g. "Bash,Edit")
+  -h, --help                           help for qodercli
+      --input-format string            Input format for non-interactive mode (choices: "text", "stream-json") (default "text")
+      --max-output-tokens string       Max tokens for model output response.(choices: "16k", "32k")
+      --max-turns int                  Maximum agent loop cycles (0 for unlimited) - only effective in --print mode
+      --model string                   Specify the model level to use for the session (choices: "auto", "efficient", "gmodel", "kmodel", "lite", "mmodel", "performance", "q35model", "qmodel", "ultimate")
+  -f, --output-format string           Output format for non-interactive mode (choices: "text", "json", "stream-json") (default "text")
+      --path string                    Worktree path of the worktree job (only works with --worktree)
+  -p, --print string                   Print response and exit (useful for pipes)
+  -q, --quiet                          Hide spinner in non-interactive mode
+  -r, --resume string                  Resume a conversation - provide a session Id to resume
+  -v, --version                        Version
+      --with-claude-config             Load claude code configurations in .claude folders, skills, commands, and subagents
+  -w, --workspace string               Current working directory
+      --worktree                       Start a concurrent job via git worktree
+      --yolo                           Bypass all permission checks锛坰ame as --dangerously-skip-permissions锛?
+Use "qodercli [command] --help" for more information about a command.

@@ -1,0 +1,224 @@
+package slack
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"github.com/chenhg5/cc-connect/core"
+
+	"github.com/slack-go/slack"
+	"github.com/slack-go/slack/slackevents"
+	"github.com/slack-go/slack/socketmode"
+)
+
+func init() {
+	core.RegisterPlatform("slack", New)
+}
+
+type replyContext struct {
+	channel   string
+	timestamp string // thread_ts for threading replies
+}
+
+type Platform struct {
+	botToken  string
+	appToken  string
+	allowFrom string
+	client    *slack.Client
+	socket    *socketmode.Client
+	handler   core.MessageHandler
+	cancel    context.CancelFunc
+}
+
+func New(opts map[string]any) (core.Platform, error) {
+	botToken, _ := opts["bot_token"].(string)
+	appToken, _ := opts["app_token"].(string)
+	allowFrom, _ := opts["allow_from"].(string)
+	if botToken == "" || appToken == "" {
+		return nil, fmt.Errorf("slack: bot_token and app_token are required")
+	}
+	return &Platform{
+		botToken:  botToken,
+		appToken:  appToken,
+		allowFrom: allowFrom,
+	}, nil
+}
+
+func (p *Platform) Name() string { return "slack" }
+
+func (p *Platform) Start(handler core.MessageHandler) error {
+	p.handler = handler
+
+	p.client = slack.New(p.botToken,
+		slack.OptionAppLevelToken(p.appToken),
+	)
+	p.socket = socketmode.New(p.client)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	p.cancel = cancel
+
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case evt := <-p.socket.Events:
+				p.handleEvent(evt)
+			}
+		}
+	}()
+
+	go func() {
+		if err := p.socket.RunContext(ctx); err != nil {
+			slog.Error("slack: socket mode error", "error", err)
+		}
+	}()
+
+	slog.Info("slack: socket mode connected")
+	return nil
+}
+
+func (p *Platform) handleEvent(evt socketmode.Event) {
+	switch evt.Type {
+	case socketmode.EventTypeEventsAPI:
+		data, ok := evt.Data.(slackevents.EventsAPIEvent)
+		if !ok {
+			return
+		}
+		p.socket.Ack(*evt.Request)
+
+		if data.Type == slackevents.CallbackEvent {
+			switch ev := data.InnerEvent.Data.(type) {
+			case *slackevents.MessageEvent:
+				if ev.BotID != "" || ev.User == "" {
+					return
+				}
+
+				slog.Debug("slack: message received", "user", ev.User, "channel", ev.Channel)
+
+				if !core.AllowList(p.allowFrom, ev.User) {
+					slog.Debug("slack: message from unauthorized user", "user", ev.User)
+					return
+				}
+
+				sessionKey := fmt.Sprintf("slack:%s:%s", ev.Channel, ev.User)
+				ts := ev.TimeStamp
+
+				var images []core.ImageAttachment
+				var audio *core.AudioAttachment
+				for _, f := range ev.Files {
+					if f.Mimetype != "" && strings.HasPrefix(f.Mimetype, "audio/") {
+						data, err := p.downloadSlackFile(f.URLPrivateDownload)
+						if err != nil {
+							slog.Error("slack: download audio failed", "error", err)
+							continue
+						}
+						format := "mp3"
+						if parts := strings.SplitN(f.Mimetype, "/", 2); len(parts) == 2 {
+							format = parts[1]
+						}
+						audio = &core.AudioAttachment{
+							MimeType: f.Mimetype, Data: data, Format: format,
+						}
+					} else if f.Mimetype != "" && strings.HasPrefix(f.Mimetype, "image/") {
+						imgData, err := p.downloadSlackFile(f.URLPrivateDownload)
+						if err != nil {
+							slog.Error("slack: download file failed", "error", err)
+							continue
+						}
+						images = append(images, core.ImageAttachment{
+							MimeType: f.Mimetype, Data: imgData, FileName: f.Name,
+						})
+					}
+				}
+
+				if ev.Text == "" && len(images) == 0 && audio == nil {
+					return
+				}
+
+				msg := &core.Message{
+					SessionKey: sessionKey, Platform: "slack",
+					UserID: ev.User, UserName: ev.User,
+					Content: ev.Text, Images: images, Audio: audio,
+					ReplyCtx: replyContext{channel: ev.Channel, timestamp: ts},
+				}
+				p.handler(p, msg)
+			}
+		}
+
+	case socketmode.EventTypeConnecting:
+		slog.Debug("slack: connecting...")
+	case socketmode.EventTypeConnected:
+		slog.Info("slack: connected")
+	case socketmode.EventTypeConnectionError:
+		slog.Error("slack: connection error")
+	}
+}
+
+func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
+	rc, ok := rctx.(replyContext)
+	if !ok {
+		return fmt.Errorf("slack: invalid reply context type %T", rctx)
+	}
+
+	opts := []slack.MsgOption{
+		slack.MsgOptionText(content, false),
+	}
+	if rc.timestamp != "" {
+		opts = append(opts, slack.MsgOptionTS(rc.timestamp))
+	}
+
+	_, _, err := p.client.PostMessageContext(ctx, rc.channel, opts...)
+	if err != nil {
+		return fmt.Errorf("slack: send: %w", err)
+	}
+	return nil
+}
+
+// Send sends a new message (not a reply)
+func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
+	rc, ok := rctx.(replyContext)
+	if !ok {
+		return fmt.Errorf("slack: invalid reply context type %T", rctx)
+	}
+
+	_, _, err := p.client.PostMessageContext(ctx, rc.channel, slack.MsgOptionText(content, false))
+	if err != nil {
+		return fmt.Errorf("slack: send: %w", err)
+	}
+	return nil
+}
+
+func (p *Platform) downloadSlackFile(url string) ([]byte, error) {
+	if url == "" {
+		return nil, fmt.Errorf("empty URL")
+	}
+	req, _ := http.NewRequest("GET", url, nil)
+	req.Header.Set("Authorization", "Bearer "+p.botToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	return io.ReadAll(resp.Body)
+}
+
+func (p *Platform) ReconstructReplyCtx(sessionKey string) (any, error) {
+	// slack:{channel}:{user}
+	parts := strings.SplitN(sessionKey, ":", 3)
+	if len(parts) < 2 || parts[0] != "slack" {
+		return nil, fmt.Errorf("slack: invalid session key %q", sessionKey)
+	}
+	return replyContext{channel: parts[1]}, nil
+}
+
+func (p *Platform) Stop() error {
+	if p.cancel != nil {
+		p.cancel()
+	}
+	return nil
+}
